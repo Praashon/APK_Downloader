@@ -307,17 +307,34 @@ async function searchModSite(config, appName, packageId) {
 }
 
 // Security: Prevent SSRF by validating IPs
+const PRIVATE_IPV4_RE = /(^127\.)|(^10\.)|(^172\.1[6-9]\.)|(^172\.2[0-9]\.)|(^172\.3[0-1]\.)|(^192\.168\.)|(^0\.)|(^169\.254\.)|(^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.)|(^198\.1[89]\.)|(^240\.)/;
+
+function isPrivateAddress(address) {
+    // Handle IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+    const ipv4 = address.startsWith('::ffff:') ? address.slice(7) : address;
+    if (PRIVATE_IPV4_RE.test(ipv4)) return true;
+
+    // Block loopback, unspecified
+    if (address === '::1' || address === '::') return true;
+    // Block ULA (fc00::/7 covers fc and fd prefixes)
+    if (/^[fF][cCdD]/i.test(address)) return true;
+    // Block link-local (fe80::/10 covers fe80-febf)
+    if (/^[fF][eE][89aAbB]/i.test(address)) return true;
+    // Block multicast (ff00::/8)
+    if (/^[fF][fF]/i.test(address)) return true;
+
+    return false;
+}
+
 async function isSafeUrl(url) {
     try {
         const { hostname, protocol } = new URL(url);
         if (!['http:', 'https:'].includes(protocol)) return false;
 
-        const { address } = await dns.lookup(hostname);
-
-        // Block private/local IPs (IPv4)
-        if (address.match(/(^127\.)|(^10\.)|(^172\.1[6-9]\.)|(^172\.2[0-9]\.)|(^172\.3[0-1]\.)|(^192\.168\.)|(^0\.)|(^169\.254\.)/)) return false;
-        // Block IPv6 local
-        if (address === '::1' || address.match(/^[fF][cCdD]/) || address.match(/^[fF][eE]80/)) return false;
+        const results = await dns.lookup(hostname, { all: true });
+        for (const { address } of results) {
+            if (isPrivateAddress(address)) return false;
+        }
 
         return true;
     } catch { return false; }
