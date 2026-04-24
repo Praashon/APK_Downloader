@@ -6,6 +6,7 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const dns = require('dns').promises;
+const net = require('net');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -307,20 +308,51 @@ async function searchModSite(config, appName, packageId) {
 }
 
 // Security: Prevent SSRF by validating IPs
+function isPublicIp(address) {
+    let ip = address;
+
+    // Normalize IPv4-mapped IPv6 (::ffff:x.x.x.x)
+    const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    if (mapped) ip = mapped[1];
+
+    if (net.isIPv4(ip)) {
+        const p = ip.split('.').map(Number);
+        if (p[0] === 0) return false;                                    // 0.0.0.0/8
+        if (p[0] === 10) return false;                                   // 10.0.0.0/8
+        if (p[0] === 127) return false;                                  // 127.0.0.0/8
+        if (p[0] === 169 && p[1] === 254) return false;                  // 169.254.0.0/16 link-local
+        if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return false;      // 172.16.0.0/12
+        if (p[0] === 192 && p[1] === 168) return false;                  // 192.168.0.0/16
+        if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return false;     // 100.64.0.0/10 CGN
+        if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return false;  // 198.18.0.0/15 benchmark
+        if (p[0] >= 240) return false;                                   // 240.0.0.0/4 reserved
+        return true;
+    }
+
+    // IPv6 checks
+    if (ip === '::1' || ip === '::') return false;  // loopback & unspecified
+    if (/^f[cd]/i.test(ip)) return false;            // fc00::/7 ULA
+    if (/^fe[89ab]/i.test(ip)) return false;         // fe80::/10 link-local
+    if (/^ff/i.test(ip)) return false;               // ff00::/8 multicast
+
+    return true;
+}
+
 async function isSafeUrl(url) {
     try {
         const { hostname, protocol } = new URL(url);
-        if (!['http:', 'https:'].includes(protocol)) return false;
+        if (!['http:', 'https:'].includes(protocol)) return { safe: false };
 
-        const { address } = await dns.lookup(hostname);
+        // Resolve all addresses to prevent bypasses via multiple DNS records
+        const results = await dns.lookup(hostname, { all: true });
+        if (!results.length) return { safe: false };
 
-        // Block private/local IPs (IPv4)
-        if (address.match(/(^127\.)|(^10\.)|(^172\.1[6-9]\.)|(^172\.2[0-9]\.)|(^172\.3[0-1]\.)|(^192\.168\.)|(^0\.)|(^169\.254\.)/)) return false;
-        // Block IPv6 local
-        if (address === '::1' || address.match(/^[fF][cCdD]/) || address.match(/^[fF][eE]80/)) return false;
+        for (const { address } of results) {
+            if (!isPublicIp(address)) return { safe: false };
+        }
 
-        return true;
-    } catch { return false; }
+        return { safe: true, address: results[0].address, family: results[0].family };
+    } catch { return { safe: false }; }
 }
 
 // Get mod APK from all sources
@@ -505,10 +537,16 @@ app.get('/api/download-apk', async (req, res) => {
         console.log(`\nDownloading: ${filename}`);
         
         for (let i = 0; i < 8; i++) {
-            // Security Check
-            if (!(await isSafeUrl(currentUrl))) {
+            // Security Check — resolve DNS once and pin the address
+            const check = await isSafeUrl(currentUrl);
+            if (!check.safe) {
                 return res.status(403).json({ error: 'Access to this URL is forbidden' });
             }
+
+            // Pin the validated IP to prevent DNS rebinding between check and connect
+            const pinnedLookup = (_hostname, _opts, cb) => cb(null, check.address, check.family);
+            const pinnedHttps = new https.Agent({ rejectUnauthorized: false, keepAlive: true, maxSockets: 50, lookup: pinnedLookup });
+            const pinnedHttp = new http.Agent({ keepAlive: true, maxSockets: 50, lookup: pinnedLookup });
 
             try {
                 const resp = await downloadClient({
@@ -523,7 +561,9 @@ app.get('/api/download-apk', async (req, res) => {
                     },
                     responseType: 'stream',
                     maxRedirects: 0, // Manual redirect handling for security
-                    validateStatus: s => s < 400
+                    validateStatus: s => s < 400,
+                    httpAgent: pinnedHttp,
+                    httpsAgent: pinnedHttps
                 });
 
                 // Handle redirects
