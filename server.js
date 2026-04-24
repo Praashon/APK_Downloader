@@ -307,17 +307,34 @@ async function searchModSite(config, appName, packageId) {
 }
 
 // Security: Prevent SSRF by validating IPs
+function isPrivateIPv4(ip) {
+    return /^(127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[0-2]\d)\.|198\.1[89]\.|240\.)/.test(ip);
+}
+
 async function isSafeUrl(url) {
     try {
         const { hostname, protocol } = new URL(url);
         if (!['http:', 'https:'].includes(protocol)) return false;
 
-        const { address } = await dns.lookup(hostname);
+        const results = await dns.lookup(hostname, { all: true });
 
-        // Block private/local IPs (IPv4)
-        if (address.match(/(^127\.)|(^10\.)|(^172\.1[6-9]\.)|(^172\.2[0-9]\.)|(^172\.3[0-1]\.)|(^192\.168\.)|(^0\.)|(^169\.254\.)/)) return false;
-        // Block IPv6 local
-        if (address === '::1' || address.match(/^[fF][cCdD]/) || address.match(/^[fF][eE]80/)) return false;
+        for (const { address } of results) {
+            // Normalize IPv4-mapped IPv6 (::ffff:x.x.x.x)
+            const mapped = address.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+            if (mapped) {
+                if (isPrivateIPv4(mapped[1])) return false;
+                continue;
+            }
+
+            // Block private/local IPv4
+            if (isPrivateIPv4(address)) return false;
+
+            // Block IPv6 loopback, unspecified, ULA, link-local (fe80::/10), multicast (ff00::/8)
+            if (address === '::1' || address === '::' ||
+                /^[fF][cCdD]/i.test(address) ||
+                /^[fF][eE][89aAbB]/i.test(address) ||
+                /^[fF]{2}/i.test(address)) return false;
+        }
 
         return true;
     } catch { return false; }
