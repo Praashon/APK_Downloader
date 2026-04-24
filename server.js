@@ -6,6 +6,7 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const dns = require('dns').promises;
+const net = require('net');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -306,21 +307,39 @@ async function searchModSite(config, appName, packageId) {
     }
 }
 
-// Security: Prevent SSRF by validating IPs
-async function isSafeUrl(url) {
+// Check if an IP address is private/local/reserved
+function isPrivateIP(address) {
+    // Handle IPv4-mapped IPv6 addresses (::ffff:x.x.x.x)
+    const mapped = address.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    const ipv4 = mapped ? mapped[1] : (net.isIPv4(address) ? address : null);
+
+    if (ipv4) {
+        return /^(127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|198\.1[89]\.|240\.)/.test(ipv4);
+    }
+
+    if (address === '::1' || address === '::') return true;
+    if (/^f[cd]/i.test(address)) return true;
+    if (/^fe[89ab]/i.test(address)) return true;
+    if (/^ff/i.test(address)) return true;
+
+    return false;
+}
+
+// Security: Prevent SSRF by validating IPs.
+// Returns { hostname, address, family } on success, or null if blocked.
+async function validateUrl(url) {
     try {
         const { hostname, protocol } = new URL(url);
-        if (!['http:', 'https:'].includes(protocol)) return false;
+        if (!['http:', 'https:'].includes(protocol)) return null;
 
-        const { address } = await dns.lookup(hostname);
+        const addresses = await dns.lookup(hostname, { all: true });
 
-        // Block private/local IPs (IPv4)
-        if (address.match(/(^127\.)|(^10\.)|(^172\.1[6-9]\.)|(^172\.2[0-9]\.)|(^172\.3[0-1]\.)|(^192\.168\.)|(^0\.)|(^169\.254\.)/)) return false;
-        // Block IPv6 local
-        if (address === '::1' || address.match(/^[fF][cCdD]/) || address.match(/^[fF][eE]80/)) return false;
+        for (const { address } of addresses) {
+            if (isPrivateIP(address)) return null;
+        }
 
-        return true;
-    } catch { return false; }
+        return { hostname, address: addresses[0].address, family: addresses[0].family };
+    } catch { return null; }
 }
 
 // Get mod APK from all sources
@@ -505,10 +524,22 @@ app.get('/api/download-apk', async (req, res) => {
         console.log(`\nDownloading: ${filename}`);
         
         for (let i = 0; i < 8; i++) {
-            // Security Check
-            if (!(await isSafeUrl(currentUrl))) {
+            // Security Check: validate URL and resolve DNS
+            const resolved = await validateUrl(currentUrl);
+            if (!resolved) {
                 return res.status(403).json({ error: 'Access to this URL is forbidden' });
             }
+
+            // Pin the resolved IP via a custom lookup to prevent DNS rebinding
+            const pinnedLookup = (_hostname, _opts, cb) => {
+                cb(null, resolved.address, resolved.family);
+            };
+            const pinnedHttpsAgent = new https.Agent({
+                rejectUnauthorized: false, keepAlive: false, lookup: pinnedLookup
+            });
+            const pinnedHttpAgent = new http.Agent({
+                keepAlive: false, lookup: pinnedLookup
+            });
 
             try {
                 const resp = await downloadClient({
@@ -517,13 +548,15 @@ app.get('/api/download-apk', async (req, res) => {
                     headers: {
                         'User-Agent': UA,
                         'Accept': '*/*',
-                        'Accept-Encoding': 'identity', // No compression for faster streaming
+                        'Accept-Encoding': 'identity',
                         'Referer': new URL(currentUrl).origin + '/',
                         'Connection': 'keep-alive'
                     },
                     responseType: 'stream',
-                    maxRedirects: 0, // Manual redirect handling for security
-                    validateStatus: s => s < 400
+                    maxRedirects: 0,
+                    validateStatus: s => s < 400,
+                    httpsAgent: pinnedHttpsAgent,
+                    httpAgent: pinnedHttpAgent
                 });
 
                 // Handle redirects
