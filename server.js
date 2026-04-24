@@ -485,6 +485,7 @@ app.get('/api/download-apk', async (req, res) => {
 
                 // Handle redirects
                 if (resp.status >= 300 && resp.status < 400 && resp.headers.location) {
+                    resp.data.destroy?.();
                     currentUrl = new URL(resp.headers.location, currentUrl).toString();
                     continue;
                 }
