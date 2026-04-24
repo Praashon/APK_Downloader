@@ -307,17 +307,43 @@ async function searchModSite(config, appName, packageId) {
 }
 
 // Security: Prevent SSRF by validating IPs
+const PRIVATE_IPV4_RE = /(^127\.)|(^10\.)|(^172\.1[6-9]\.)|(^172\.2[0-9]\.)|(^172\.3[0-1]\.)|(^192\.168\.)|(^0\.)|(^169\.254\.)|(^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.)|(^198\.1[89]\.)|(^240\.)/;
+
+function isPrivateAddress(address) {
+    // Handle IPv4-mapped IPv6 addresses (::ffff:x.x.x.x)
+    const ipv4Mapped = address.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    const ipv4 = ipv4Mapped ? ipv4Mapped[1] : address;
+
+    // Block private/local/reserved IPv4 ranges
+    if (PRIVATE_IPV4_RE.test(ipv4)) return true;
+
+    // Block IPv6: loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+    if (address === '::1' || address === '::') return true;
+    if (/^[fF][cCdD]/i.test(address)) return true;
+    if (/^[fF][eE][89aAbB]/i.test(address)) return true;
+    if (/^[fF][fF]/i.test(address)) return true;
+
+    return false;
+}
+
 async function isSafeUrl(url) {
     try {
         const { hostname, protocol } = new URL(url);
         if (!['http:', 'https:'].includes(protocol)) return false;
 
-        const { address } = await dns.lookup(hostname);
+        // Resolve all addresses and reject if any is private
+        const addresses = await dns.resolve4(hostname).catch(() => []);
+        const addresses6 = await dns.resolve6(hostname).catch(() => []);
+        const allAddresses = [...addresses, ...addresses6];
 
-        // Block private/local IPs (IPv4)
-        if (address.match(/(^127\.)|(^10\.)|(^172\.1[6-9]\.)|(^172\.2[0-9]\.)|(^172\.3[0-1]\.)|(^192\.168\.)|(^0\.)|(^169\.254\.)/)) return false;
-        // Block IPv6 local
-        if (address === '::1' || address.match(/^[fF][cCdD]/) || address.match(/^[fF][eE]80/)) return false;
+        // Also check via dns.lookup (OS resolver) to catch /etc/hosts entries
+        try {
+            const { address } = await dns.lookup(hostname);
+            if (!allAddresses.includes(address)) allAddresses.push(address);
+        } catch {}
+
+        if (allAddresses.length === 0) return false;
+        if (allAddresses.some(addr => isPrivateAddress(addr))) return false;
 
         return true;
     } catch { return false; }
